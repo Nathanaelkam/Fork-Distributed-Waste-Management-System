@@ -1,41 +1,89 @@
-// Provisional names/values: verify against docs/api/locations.yaml (Feature 18) before the first PR.
+// Copied from the API contracts (do not invent values):
+//  - docs/api/locations.yaml     Feature 18, report API (PR #95)
+//  - docs/api/reporter-pwa.yaml  Feature 44, reporter PWA / offline queue (PR #126); its QueuedReport
+//    record (local_id, payload, queued_at, state, attempts) is added with the offline PR
 
-export const AMOUNT_BUCKETS = ["EMPTY", "LOW", "MODERATE", "HIGH", "OVERFLOW"] as const;
+export const AMOUNT_BUCKETS = ["empty", "low", "moderate", "high", "overflow"] as const;
 export type AmountBucket = (typeof AMOUNT_BUCKETS)[number];
 
 // Labels and ranges come from the README (Dimension A). Colors are NOT defined here:
 // the palette lives in services/map/style/palette.json (single source of truth).
 export const AMOUNT_INFO: Record<AmountBucket, { label: string; range: string }> = {
-  EMPTY: { label: "Empty", range: "0–10 %" },
-  LOW: { label: "Low", range: "11–40 %" },
-  MODERATE: { label: "Moderate", range: "41–70 %" },
-  HIGH: { label: "High", range: "71–90 %" },
-  OVERFLOW: { label: "Overflow", range: "over 90 %" },
+  empty: { label: "Empty", range: "0–10 %" },
+  low: { label: "Low", range: "11–40 %" },
+  moderate: { label: "Moderate", range: "41–70 %" },
+  high: { label: "High", range: "71–90 %" },
+  overflow: { label: "Overflow", range: "over 90 %" },
 };
 
-// Placeholder list: replace with the values allowed by the API.
-export const WASTE_TYPES = ["household", "plastic", "organic", "construction", "hazardous", "other"] as const;
+export const WASTE_TYPES = [
+  "household",
+  "plastic",
+  "organic",
+  "construction",
+  "electronic",
+  "hazardous",
+  "mixed",
+  "other",
+] as const;
 export type WasteType = (typeof WASTE_TYPES)[number];
 
-export type LocationSource = "GPS" | "MANUAL";
+/** What a user may send. `sensor` exists only on reports from IoT devices. */
+export const LOCATION_SOURCES = ["gps", "manual_pin"] as const;
+export type LocationSource = (typeof LOCATION_SOURCES)[number];
+export type ReportLocationSource = LocationSource | "sensor";
 
-/** What the reporter app sends. `id` and `capturedAt` are generated on the device. */
-export interface CreateReportInput {
-  id: string; // client-generated UUID, makes retries safe (idempotency)
-  capturedAt: string; // ISO 8601, time of capture, NOT time of sync
+export const REPORT_STATUSES = ["open", "collection_requested", "collected", "invalid"] as const;
+export type ReportStatus = (typeof REPORT_STATUSES)[number];
+
+export type ReporterRole = "citizen" | "field_agent" | "supervisor" | "admin" | "sensor";
+
+export const DESCRIPTION_MAX_LENGTH = 500;
+export const ACCURACY_MAX_METERS = 10_000;
+
+/**
+ * Body of POST /v1/api/locations/reports (ReportCreate).
+ * The API rejects unknown fields, and takes the reporter from the JWT: never send ids or reporter data.
+ */
+export interface ReportCreate {
   latitude: number;
   longitude: number;
-  accuracyMeters?: number;
-  locationSource: LocationSource;
-  amountBucket: AmountBucket;
-  wasteType: WasteType;
-  photo?: Blob;
+  accuracy_m?: number;
+  location_source?: LocationSource; // defaults to "gps"
+  amount_bucket: AmountBucket;
+  waste_type: WasteType;
+  description?: string;
+  observed_at?: string; // ISO 8601, when the waste was seen; may not be in the future
 }
 
-/** What the server returns. */
-export interface WasteReport extends Omit<CreateReportInput, "photo"> {
-  reporterId: string;
-  tenantId: string;
-  version: number; // stands in for the ETag
-  photoUrl?: string;
+/** Body of PATCH /reports/{id} (ReportUpdate). At least one field; location and reporter cannot change. */
+export interface ReportUpdate {
+  amount_bucket?: AmountBucket;
+  waste_type?: WasteType;
+  description?: string;
+  status?: ReportStatus;
+}
+
+/** A report as returned by the server. */
+export interface Report {
+  id: string;
+  tenant_id: string;
+  latitude: number;
+  longitude: number;
+  accuracy_m: number | null;
+  location_source: ReportLocationSource;
+  amount_bucket: AmountBucket;
+  waste_type: WasteType;
+  description: string | null;
+  status: ReportStatus;
+  reporter: { id: string; role: ReporterRole };
+  observed_at: string;
+  created_at: string;
+  updated_at: string;
+  version: number; // same value as the ETag
+}
+
+export interface ReportPage {
+  items: Report[];
+  next_cursor: string | null;
 }

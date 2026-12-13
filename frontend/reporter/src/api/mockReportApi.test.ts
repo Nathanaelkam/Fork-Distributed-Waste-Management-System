@@ -1,15 +1,15 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { CreateReportInput } from "../types/report";
+import type { ReportCreate } from "../types/report";
 import { MockReportApi } from "./mockReportApi";
 
-const buildInput = (overrides: Partial<CreateReportInput> = {}): CreateReportInput => ({
-  id: "11111111-1111-4111-8111-111111111111",
-  capturedAt: "2026-12-05T10:00:00Z",
-  latitude: 3.85,
-  longitude: 11.5,
-  locationSource: "GPS",
-  amountBucket: "LOW",
-  wasteType: "plastic",
+const KEY_A = "01JDEXAMPLE0000000000000A1";
+const KEY_B = "01JDEXAMPLE0000000000000B2";
+
+const buildBody = (overrides: Partial<ReportCreate> = {}): ReportCreate => ({
+  latitude: 3.848,
+  longitude: 11.502,
+  amount_bucket: "low",
+  waste_type: "plastic",
   ...overrides,
 });
 
@@ -20,53 +20,114 @@ describe("MockReportApi", () => {
     api = new MockReportApi(0);
   });
 
-  it("creates a report and adds the server-side fields", async () => {
-    const report = await api.createReport(buildInput());
-    expect(report.reporterId).toBeTruthy();
-    expect(report.tenantId).toBeTruthy();
-    expect(report.version).toBe(1);
-  });
+  describe("createReport", () => {
+    it("returns a Report with the server-side fields", async () => {
+      const report = await api.createReport(buildBody(), KEY_A);
+      expect(report.id).toBeTruthy();
+      expect(report.tenant_id).toBeTruthy();
+      expect(report.reporter.id).toBeTruthy();
+      expect(report.status).toBe("open");
+      expect(report.version).toBe(1);
+      expect(report.location_source).toBe("gps"); // default
+      expect(report.description).toBeNull();
+    });
 
-  it("keeps the client-generated id and the capture time", async () => {
-    const report = await api.createReport(buildInput());
-    expect(report.id).toBe("11111111-1111-4111-8111-111111111111");
-    expect(report.capturedAt).toBe("2026-12-05T10:00:00Z");
-  });
+    it("keeps observed_at when the client sends it, and defaults it otherwise", async () => {
+      const sent = await api.createReport(buildBody({ observed_at: "2026-12-01T08:00:00Z" }), KEY_A);
+      expect(sent.observed_at).toBe("2026-12-01T08:00:00Z");
+      const defaulted = await api.createReport(buildBody(), KEY_B);
+      expect(defaulted.observed_at).toBe(defaulted.created_at);
+    });
 
-  it("does not create a duplicate when the same id is sent twice", async () => {
-    await api.createReport(buildInput());
-    await api.createReport(buildInput());
-    const reports = await api.listReports();
-    expect(reports.filter((r) => r.id === "11111111-1111-4111-8111-111111111111")).toHaveLength(1);
-  });
+    it("does not create a second report when the same idempotency key is replayed", async () => {
+      const first = await api.createReport(buildBody(), KEY_A);
+      const replay = await api.createReport(buildBody(), KEY_A);
+      expect(replay.id).toBe(first.id);
+      const { items } = await api.listReports();
+      expect(items.filter((r) => r.id === first.id)).toHaveLength(1);
+    });
 
-  it("lists created reports", async () => {
-    await api.createReport(buildInput());
-    const reports = await api.listReports();
-    expect(reports.some((r) => r.id === "11111111-1111-4111-8111-111111111111")).toBe(true);
-  });
+    it("creates two reports for two different keys", async () => {
+      const a = await api.createReport(buildBody(), KEY_A);
+      const b = await api.createReport(buildBody(), KEY_B);
+      expect(a.id).not.toBe(b.id);
+    });
 
-  it("fails with 404 for an unknown report", async () => {
-    await expect(api.getReport("does-not-exist")).rejects.toMatchObject({ status: 404 });
-  });
+    it("rejects unknown fields such as an id or capturedAt (422)", async () => {
+      const body = { ...buildBody(), id: "abc", capturedAt: "2026-12-01T08:00:00Z" } as unknown as ReportCreate;
+      await expect(api.createReport(body, KEY_A)).rejects.toMatchObject({
+        status: 422,
+        errors: expect.arrayContaining([
+          expect.objectContaining({ field: "id" }),
+          expect.objectContaining({ field: "capturedAt" }),
+        ]),
+      });
+    });
 
-  it("updates a report and increments its version", async () => {
-    const created = await api.createReport(buildInput());
-    const updated = await api.updateReport(created.id, { amountBucket: "HIGH" }, created.version);
-    expect(updated.amountBucket).toBe("HIGH");
-    expect(updated.version).toBe(created.version + 1);
-  });
+    it("rejects values outside the contract enums (422)", async () => {
+      const body = buildBody({ amount_bucket: "HIGH" as never, waste_type: "metal" as never });
+      await expect(api.createReport(body, KEY_A)).rejects.toMatchObject({
+        status: 422,
+        errors: expect.arrayContaining([
+          expect.objectContaining({ field: "amount_bucket" }),
+          expect.objectContaining({ field: "waste_type" }),
+        ]),
+      });
+    });
 
-  it("rejects an update made with an outdated version (412)", async () => {
-    const created = await api.createReport(buildInput());
-    await api.updateReport(created.id, { amountBucket: "HIGH" }, created.version);
-    await expect(api.updateReport(created.id, { amountBucket: "EMPTY" }, created.version)).rejects.toMatchObject({
-      status: 412,
+    it("rejects coordinates out of range, a too long description and a future observed_at (422)", async () => {
+      await expect(api.createReport(buildBody({ latitude: 91 }), KEY_A)).rejects.toMatchObject({ status: 422 });
+      await expect(api.createReport(buildBody({ description: "x".repeat(501) }), KEY_A)).rejects.toMatchObject({
+        status: 422,
+      });
+      await expect(
+        api.createReport(buildBody({ observed_at: "2999-01-01T00:00:00Z" }), KEY_A),
+      ).rejects.toMatchObject({ status: 422 });
+    });
+
+    it("accepts manual_pin and a 500 character description", async () => {
+      const report = await api.createReport(
+        buildBody({ location_source: "manual_pin", description: "x".repeat(500) }),
+        KEY_A,
+      );
+      expect(report.location_source).toBe("manual_pin");
+    });
+
+    it("fails with status 0 when a network failure is simulated", async () => {
+      api.simulateNetworkFailure = true;
+      await expect(api.createReport(buildBody(), KEY_A)).rejects.toMatchObject({ status: 0 });
     });
   });
 
-  it("fails with status 0 when a network failure is simulated", async () => {
-    api.simulateNetworkFailure = true;
-    await expect(api.createReport(buildInput())).rejects.toMatchObject({ status: 0 });
+  describe("listReports / getReport", () => {
+    it("filters by amount_bucket and returns a page", async () => {
+      await api.createReport(buildBody({ amount_bucket: "overflow" }), KEY_A);
+      const page = await api.listReports({ amount_bucket: ["overflow"] });
+      expect(page.items).toHaveLength(1);
+      expect(page.items[0]?.amount_bucket).toBe("overflow");
+      expect(page.next_cursor).toBeNull();
+    });
+
+    it("fails with 404 for an unknown report", async () => {
+      await expect(api.getReport("does-not-exist")).rejects.toMatchObject({ status: 404 });
+    });
+  });
+
+  describe("updateReport", () => {
+    it("updates a report and increments its version", async () => {
+      const created = await api.createReport(buildBody(), KEY_A);
+      const updated = await api.updateReport(created.id, { amount_bucket: "high" }, created.version);
+      expect(updated.amount_bucket).toBe("high");
+      expect(updated.version).toBe(created.version + 1);
+    });
+
+    it("rejects an outdated version (412) and an empty patch (422)", async () => {
+      const created = await api.createReport(buildBody(), KEY_A);
+      await api.updateReport(created.id, { amount_bucket: "high" }, created.version);
+      await expect(api.updateReport(created.id, { amount_bucket: "empty" }, created.version)).rejects.toMatchObject({
+        status: 412,
+      });
+      await expect(api.updateReport(created.id, {}, created.version + 1)).rejects.toMatchObject({ status: 422 });
+    });
   });
 });
